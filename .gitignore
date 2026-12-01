@@ -1,3 +1,4 @@
 3DModels/
 __pycache__/
 src/reach/checkpoints/
+*.pth
