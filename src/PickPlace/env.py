@@ -8,14 +8,19 @@ from pathlib import Path
 
 class PickPlaceEnv(gym.Env):
 
-    def __init__(self):
-        
+    def __init__(self, start_states=None, start_prob=0.5):
+        """
+        start_states : fichier d'états de départ écrit par expert.py (None = tous les épisodes partent du début)
+        start_prob : part des épisodes qui démarrent d'un de ces états, les autres partent du début
+        """
+
         # Constante
         self.maxDecision = 150 # à 10 décisions à la seconde, ca fait 15 secondes de manipulation
         self.stepModel = 50 # 50 pas de 2ms dans MuJoCo = 100 ms entre chaque décision de l'agent
         self.maximumAngle = 5*(np.pi/180) # 5 degrés maximum par décision
         self.maximumGripper = 0.2 #radian par décision (total : 1.6 rad)
         self.successDist = 0.02 #Le cube est à moins de 0.02 m de la cible
+        self.successSteps = 5 #Décisions de suite où le cube doit rester déposé sur la cible (0.5 s)
         self.liftHeight = 0.02 #Le cube est soulevé de 0.02 m par rapport à sa position de repos
         self.cubeRestZ = 0.0 #Le sol est à z = -0.015 + demi-côté du cube (0.015)
         self.spawnX = (-0.20, 0.20)
@@ -34,7 +39,7 @@ class PickPlaceEnv(gym.Env):
         # Un cube a une physique derrière, impliquant l'utilisation de freejoint (7 valeurs dans qpos et 6 dans qvel)
         cube = spec.worldbody.add_body(name="cube", pos=[0, 0.2, self.cubeRestZ])
         cube.add_freejoint()#freejoint permet d'avoir un corps avec de la physique
-        cube.add_geom(name="cube_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.015]*3, mass=0.02, rgba=[1,0,0,1], friction=[1, 0.005, 0.0001])
+        cube.add_geom(name="cube_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.015]*3, mass=0.01, rgba=[1,0,0,1], friction=[1, 0.005, 0.0001])
 
         # Sphère verte pour visualiser la cible, ajoutée ici plutôt que dans le XML (3DModels n'est pas versionné)
         # Corps mocap : placé directement depuis Python, sans physique
@@ -66,27 +71,39 @@ class PickPlaceEnv(gym.Env):
 
         self._floor_geom = self.model.geom("floor").id
 
+        # Départs en cours de route (entraînement seulement) : des états pris dans des pick & place réussis de expert.py
+        # L'agent rencontre ainsi la saisie, le transport et le dépôt avant de savoir les atteindre seul
+        self._start_prob = start_prob
+        self._start_states = None
+        if start_states is not None:
+            if not os.path.exists(start_states):
+                raise FileNotFoundError(f"{start_states} n'existe pas : lancer d'abord  uv run python src/PickPlace/expert.py")
+            self._start_states = np.load(start_states)
 
         # Positions initialisées seront défini de manière aléatoire dans reset()
         # On utilise -1,-1 en tant que "non-initialisé"
         self._target_location = np.array([-1, -1, -1], dtype=np.float32) # [x, y, z]
-        self._prev_dist_grip_cube = 1 #distance entre la pince et le cube
-        self._prev_dist_cube_target = 1 #distance entre le cube et la cible
+        self._prev_score = 0 #score de l'état à la décision précédente
         self._init_dist_grip_cube = 1 #distance initiale pince - cube
         self._init_dist_cube_target = 1#distance initiale cube - cible
         self._was_grasped = False #Booléen qui garde en mémoire si l'objet a été saisi ou non
+        self._was_lifted = False #Booléen qui garde en mémoire si l'objet a été soulevé par la pince ou non
+        self._success_count = 0 #Nombre de décisions de suite où le cube est déposé sur la cible
 
         # Définition de ce que l'agent observe
-        self.observation_space = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(17,), dtype=np.float32)
-        # [servos_1, servos_2, servos_3, servos_4, pince] en radians
+        self.observation_space = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(22,), dtype=np.float32)
+        # [servos_1, servos_2, servos_3, servos_4, servos_5, pince] en radians
+        # Consigne de la pince en radians : si elle se ferme plus que la pince, c'est que le cube bloque les doigts
         # [x, y, z] coordonnées de la cible (boule)
         # [x, y, z] coordonnées du cube
+        # [cos, sin] orientation du cube autour de la verticale, à un quart de tour près
         # Vecteur entre la position du cube et la position du bout du bras [x, y, z]
         # Vecteur entre la position du cube et la position de la cible (boule) [x, y, z]
-        # Au total, 5 + 3 + 3 + 3 + 3 = 17 entrées
+        # 1 si la pince a déjà soulevé le cube dans l'épisode, 0 sinon : le dépôt ne compte qu'après
+        # Au total, 6 + 1 + 3 + 3 + 2 + 3 + 3 + 1 = 22 entrées
 
         # Définition des actions disponibles
-        self.action_space = gym.spaces.Box(-1, 1, shape=(5,), dtype=np.float32)   # [servos_1, servos_2, servos_3, servos_4, pince]
+        self.action_space = gym.spaces.Box(-1, 1, shape=(6,), dtype=np.float32)   # [servos_1, servos_2, servos_3, servos_4, servos_5, pince]
 
     def _get_obs(self):
         """Convert internal state to observation format.
@@ -102,14 +119,28 @@ class PickPlaceEnv(gym.Env):
         cube_pos = self.data.qpos[self._cube_qpos : self._cube_qpos + 3]          # cube (monde)
 
         obs = []
-        obs.extend(self.data.qpos[:4])                    # 4 servos
+        obs.extend(self.data.qpos[:5])                    # 5 servos
         obs.append(grip_angle)                            # pince
+        obs.append(self.data.ctrl[self._grip_ctrl])       # consigne de la pince
         obs.extend(self._target_location)                 # cible
         obs.extend(cube_pos)                              # cube
+        obs.extend(self._cube_yaw())                      # orientation du cube
         obs.extend(10 * (cube_pos - grip_pos))            # vecteur bras -> cube
         obs.extend(10 * (self._target_location - cube_pos))  # vecteur cube -> cible
+        obs.append(float(self._was_lifted))               # cube déjà soulevé
 
         return np.array(obs, dtype=np.float32)
+
+    def _cube_yaw(self):
+        """
+        Renvoie [cos(4a), sin(4a)], où a est l'angle du cube autour de la verticale
+        Le facteur 4 rend l'observation identique pour deux cubes tournés d'un quart de tour : la pince les saisit pareil
+        """
+        axes = self.data.body("cube").xmat.reshape(3, 3)
+        # On prend l'axe du cube le plus horizontal, pour que l'angle reste défini quelle que soit la face posée au sol
+        axis = axes[:, np.argmin(np.abs(axes[2]))]
+        angle = np.arctan2(axis[1], axis[0])
+        return [np.cos(4 * angle), np.sin(4 * angle)]
 
     def _get_info(self):
         """Compute auxiliary information for debugging.
@@ -125,33 +156,60 @@ class PickPlaceEnv(gym.Env):
         dist_grip_cube = np.linalg.norm(cube_pos - grip_pos)
         dist_cube_target = np.linalg.norm(self._target_location - cube_pos)
         
+        right, left = self._finger_contacts()
+
         return {
             "distance_grip_cube": float(dist_grip_cube),
             "distance_cube_target": float(dist_cube_target),
             "lifted": bool(cube_pos[2] >= self.cubeRestZ + self.liftHeight),
             "grasped": self._is_grasped(),
-            "success": bool(float(dist_cube_target) <= self.successDist)
+            "released": right is None and left is None,
+            "on_target": bool(float(dist_cube_target) <= self.successDist),
+            "success": self._success_count >= self.successSteps
         }
 
-    def _is_grasped(self):
-        right = False
-        left = False
+    def _finger_contacts(self):
+        """
+        Renvoie la force avec laquelle chaque doigt appuie sur le cube, en newtons : (doigt droit, doigt gauche)
+        None pour un doigt qui ne touche pas le cube
+        """
+        right = []
+        left = []
+        force = np.zeros(6)
 
-        for c in self.data.contact[:self.data.ncon]:
+        for i, c in enumerate(self.data.contact[:self.data.ncon]):
             #On ne garde que les contacts qui impliquent le cube, et on retient le autre geom; celui qui touche le cube
+            # La normale d'un contact (c.frame[:3]) va de geom1 vers geom2 : on l'oriente du doigt vers le cube
             if c.geom1 == self._cube_geom :
                 other = c.geom2
+                push = -c.frame[:3]
             elif c.geom2 == self._cube_geom:
                 other = c.geom1
+                push = c.frame[:3].copy()
             else :
                 continue
 
+            # force[0] est la force d'appui du contact : un doigt qui effleure le cube pèse peu dans la somme
+            mujoco.mj_contactForce(self.model, self.data, i, force)
             if other in self._right_finger_geoms:
-                right = True
+                right.append(force[0] * push)
             elif other in self._left_finger_geoms:
-                left = True
+                left.append(force[0] * push)
 
-        return (right and left)
+        return (np.sum(right, axis=0) if right else None), (np.sum(left, axis=0) if left else None)
+
+    def _is_grasped(self):
+        """
+        Le cube est saisi quand les deux doigts le serrent, c'est-à-dire appuient dessus en sens opposés
+        Deux doigts posés sur la même face (le dessus du cube, par exemple) appuient dans le même sens : ça ne compte pas
+        """
+        right, left = self._finger_contacts()
+        if right is None or left is None:
+            return False
+
+        # Les deux forces doivent être à plus de 120 degrés l'une de l'autre
+        cos = np.dot(right, left) / (np.linalg.norm(right) * np.linalg.norm(left) + 1e-9)
+        return bool(cos < -0.5)
 
     def _arm_collision(self):
         """
@@ -203,6 +261,8 @@ class PickPlaceEnv(gym.Env):
         # Remise à zéro des compteur
         self.decision = 0
         self._was_grasped = False
+        self._was_lifted = False
+        self._success_count = 0
         mujoco.mj_resetData(self.model, self.data)
 
         #Cube : tirage (x,y), z = hauteur de repos
@@ -218,7 +278,9 @@ class PickPlaceEnv(gym.Env):
 
         #Ecriture du cube et de la cible dans la simulation
         self.data.qpos[self._cube_qpos : self._cube_qpos + 3] = cube_pos
-        self.data.qpos[self._cube_qpos + 3 : self._cube_qpos + 7] = [1, 0, 0, 0]
+        #Cube tourné au hasard autour de la verticale (quaternion [w, x, y, z])
+        cube_angle = self.np_random.uniform(-np.pi, np.pi)
+        self.data.qpos[self._cube_qpos + 3 : self._cube_qpos + 7] = [np.cos(cube_angle / 2), 0, 0, np.sin(cube_angle / 2)]
         self.data.mocap_pos[0] = self._target_location
 
         #Pose de départ du bras
@@ -240,10 +302,60 @@ class PickPlaceEnv(gym.Env):
         
         self._init_dist_grip_cube = max(info["distance_grip_cube"], 0.05)
         self._init_dist_cube_target = max(info["distance_cube_target"], 0.05)
-        self._prev_dist_grip_cube   = info["distance_grip_cube"]
-        self._prev_dist_cube_target = info["distance_cube_target"]
+        self._prev_score = self._score(info)
+
+        # Départ en cours de route : on remplace l'état tiré ci-dessus par un état d'un pick & place réussi
+        if self._start_states is not None and self.np_random.random() < self._start_prob:
+            self._set_state(self._start_states[self.np_random.integers(len(self._start_states))])
+            observation = self._get_obs()
+            info = self._get_info()
+            self._prev_score = self._score(info)
 
         return observation, info
+
+    def _get_state(self):
+        """
+        Tout ce qu'il faut pour reprendre l'épisode plus tard à l'état courant, dans un seul vecteur
+        """
+        return np.concatenate([self.data.qpos, self.data.qvel, self.data.ctrl, self._target_location,
+                               [self._init_dist_grip_cube, self._init_dist_cube_target, self._was_grasped, self._was_lifted]])
+
+    def _set_state(self, state):
+        """
+        Remet la simulation et les mémoires de l'épisode dans un état renvoyé par _get_state()
+        """
+        nq, nv, nu = self.model.nq, self.model.nv, self.model.nu
+        qpos, qvel, ctrl, target, memory = np.split(state, [nq, nq + nv, nq + nv + nu, nq + nv + nu + 3])
+
+        self.data.qpos[:] = qpos
+        self.data.qvel[:] = qvel
+        self.data.ctrl[:] = ctrl
+        self._target_location = target.astype(np.float32)
+        self.data.mocap_pos[0] = self._target_location
+        self._init_dist_grip_cube, self._init_dist_cube_target = memory[0], memory[1]
+        self._was_grasped, self._was_lifted = bool(memory[2]), bool(memory[3])
+        mujoco.mj_forward(self.model, self.data)
+
+    def _score(self, info):
+        """
+        Score de l'état courant, de -5 au départ à 15 quand le cube est sur la cible
+        La récompense d'une décision est la variation de ce score
+        """
+        #Approche : la pince se rapproche du cube (5 au total)
+        score = -5 * info["distance_grip_cube"] / self._init_dist_grip_cube
+
+        #Saisie : 2 dès que la pince a serré le cube une fois
+        if self._was_grasped:
+            score += 2
+
+        #Levée : 3 dès que la pince a soulevé le cube une fois
+        #Transport : le cube se rapproche de la cible (10 au total), compté seulement après la levée
+        # Pousser le cube sans jamais le soulever ne rapporte donc rien
+        # La cible est au sol : poser le cube le rapproche encore, la descente finale est payée aussi
+        if self._was_lifted:
+            score += 3 + 10 * (1 - info["distance_cube_target"] / self._init_dist_cube_target)
+
+        return score
 
     def step(self, action):
         """Execute one timestep within the environment.
@@ -261,45 +373,40 @@ class PickPlaceEnv(gym.Env):
         action = np.clip(action, -1, 1)
 
         #Bras : incrément en radians, borné aux limites des articulations
-        arm_ctrl = self.data.ctrl[:4] + action[:4] * self.maximumAngle
-        self.data.ctrl[:4] = np.clip(arm_ctrl, self.model.jnt_range[:4, 0], self.model.jnt_range[:4, 1])
+        #Le servo 5 fait tourner la pince sur elle-même, pour l'aligner avec les faces du cube
+        arm_ctrl = self.data.ctrl[:5] + action[:5] * self.maximumAngle
+        self.data.ctrl[:5] = np.clip(arm_ctrl, self.model.jnt_range[:5, 0], self.model.jnt_range[:5, 1])
 
         #Pince
-        grip_ctrl = self.data.ctrl[self._grip_ctrl] + action[4] * self.maximumGripper
+        grip_ctrl = self.data.ctrl[self._grip_ctrl] + action[5] * self.maximumGripper
         self.data.ctrl[self._grip_ctrl] = np.clip(grip_ctrl, self._grip_range[0], self._grip_range[1])
 
         for _ in range(self.stepModel):
             mujoco.mj_step(self.model, self.data)
 
-        # Retour standard de la bibliothèque
-        observation = self._get_obs()
         info = self._get_info()
         cube_pos = self.data.qpos[self._cube_qpos : self._cube_qpos + 3]
 
-        #Récompense
-        # Progrès sur chaque distance, normalisé par la distance initiale
-        # Calculés à chaque pas pour que les _prev_dist restent toujours à jour
-        progress_approach = (self._prev_dist_grip_cube - info["distance_grip_cube"]) / self._init_dist_grip_cube
-        progress_transport = (self._prev_dist_cube_target - info["distance_cube_target"]) / self._init_dist_cube_target
-        
-        reward = 0.0
-
-        #On rapproche le bras du cube tant qu'il n'est pas saisi
-        if not info["grasped"]:
-            reward += 5*progress_approach
-
-        #Première saisie de l'épisode donne un bonus
-        if info["grasped"] and not self._was_grasped : 
-            reward += 2
-            self._was_grasped = True
-
-        # Mise à jour des distances précédentes
-        self._prev_dist_grip_cube = info["distance_grip_cube"]
-        self._prev_dist_cube_target = info["distance_cube_target"]
-
-        #Le cube est saisi et soulevé, on le rapproche de la cible
+        #Dépôt : le cube doit avoir été soulevé par la pince, puis rester sur la cible sans qu'un doigt le touche
+        #Sans la première condition, pousser le cube jusqu'à la cible suffirait
         if info["grasped"] and info["lifted"]:
-            reward += 10*progress_transport
+            self._was_lifted = True
+        if self._was_lifted and info["on_target"] and info["released"]:
+            self._success_count += 1
+        else:
+            self._success_count = 0
+        info["success"] = self._success_count >= self.successSteps
+
+        # L'observation contient "cube déjà soulevé" : on la construit après la mise à jour de cette mémoire
+        observation = self._get_obs()
+
+        #Récompense : la variation du score d'une décision à la suivante
+        # S'approcher rapporte, s'éloigner coûte autant : un aller-retour rapporte zéro, aucune boucle n'est rentable
+        if info["grasped"]:
+            self._was_grasped = True
+        score = self._score(info)
+        reward = score - self._prev_score
+        self._prev_score = score
 
         #Fin de l'épisode
         terminated = False

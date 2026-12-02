@@ -63,7 +63,7 @@ with mujoco.viewer.launch_passive(model, data) as v:
             if step == 2500:
                 env.reset(seed=1)
                 print("\n--- phase 4 : env.step(), actions nulles ---")
-            obs, r, term, trunc, info = env.step(np.zeros(5, dtype=np.float32))
+            obs, r, term, trunc, info = env.step(np.zeros(6, dtype=np.float32))
             print(f"decision {env.decision:3d}  reward = {r:+.3f}  terminated = {term}  truncated = {trunc}")
             print(f"   {info}")
             if term or trunc or env.decision >= 30:
