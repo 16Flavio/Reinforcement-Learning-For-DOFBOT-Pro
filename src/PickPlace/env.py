@@ -39,7 +39,10 @@ class PickPlaceEnv(gym.Env):
         # Un cube a une physique derrière, impliquant l'utilisation de freejoint (7 valeurs dans qpos et 6 dans qvel)
         cube = spec.worldbody.add_body(name="cube", pos=[0, 0.2, self.cubeRestZ])
         cube.add_freejoint()#freejoint permet d'avoir un corps avec de la physique
-        cube.add_geom(name="cube_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.015]*3, mass=0.01, rgba=[1,0,0,1], friction=[1, 0.005, 0.0001])
+        # solref : raideur du contact. Avec la valeur par défaut (0.02), les doigts s'enfoncent de 6 mm dans un cube de 10 g
+        # 0.004 est le plus raide possible avec un pas de 2 ms (il reste 0.6 mm) ; priority impose ce réglage face aux doigts et au sol
+        cube.add_geom(name="cube_geom", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.015]*3, mass=0.01, rgba=[1,0,0,1], friction=[1, 0.005, 0.0001],
+                      solref=[0.004, 1], priority=1)
 
         # Sphère verte pour visualiser la cible, ajoutée ici plutôt que dans le XML (3DModels n'est pas versionné)
         # Corps mocap : placé directement depuis Python, sans physique
