@@ -29,6 +29,7 @@ class Expert:
 
     def __init__(self, on_step=None):
         self.env = PickPlaceEnv()
+        self.env.smooth = 0.0                      # l'expert calcule déjà des gestes continus : pas de lissage de ses actions
         self.model = self.env.model
         self.scratch = mujoco.MjData(self.model)   # copie de la simulation pour essayer des poses sans bouger le bras
         self.low, self.high = self.model.jnt_range[:4, 0], self.model.jnt_range[:4, 1]
@@ -84,7 +85,7 @@ class Expert:
 
     def _go_to(self, point, gripper, align=False):
         """Amène le bout de la pince sur le point ; align tourne aussi le poignet face au cube."""
-        ctrl = self.env.data.ctrl
+        ctrl = self.env._command  # les consignes demandées (data.ctrl les reçoit avec retard)
         angles = self._arm_angles(np.asarray(point, float), ctrl[:4].copy())
         goal = np.r_[angles, self._wrist_angle(angles, self.cube_angle) if align else ctrl[4]]
         for _ in range(45):

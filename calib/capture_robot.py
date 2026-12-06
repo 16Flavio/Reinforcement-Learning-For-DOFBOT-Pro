@@ -83,9 +83,9 @@ class RosCamera:
     def _on_info(self, msg):
         self.info = msg
 
-    def frame(self):
-        """Image prise après l'appel : on laisse passer celles qui étaient déjà en route."""
-        target, deadline = self.count + 3, time.time() + 5
+    def frame(self, skip=2):
+        """Image prise après l'appel : on laisse passer les `skip` suivantes, qui étaient peut-être déjà en route."""
+        target, deadline = self.count + skip + 1, time.time() + 5
         while self.count < target:
             if time.time() > deadline:
                 sys.exit("No image on %s: is `%s` running? If it is, look for the topic of the colour image "
@@ -119,8 +119,8 @@ class CvCamera:
         if not self.cap.isOpened():
             sys.exit("Cannot open camera %d: try another index, or stop the program that is using it." % index)
 
-    def frame(self):
-        for _ in range(5):  # vide les images en attente dans le pilote
+    def frame(self, skip=5):
+        for _ in range(skip):  # vide les images en attente dans le pilote
             self.cap.grab()
         ok, image = self.cap.read()
         if not ok:

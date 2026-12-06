@@ -141,7 +141,13 @@ class SAC():
         self.optimizer_Critic = torch.optim.Adam(list(self.Q1.parameters()) + list(self.Q2.parameters()), lr=3e-4)
         self.optimizer_alpha = torch.optim.Adam([self.log_alpha], lr=3e-4)
 
-    def update(self, batch):
+    def set_lr(self, lr):
+        # Même pas d'apprentissage pour l'acteur, les critiques et alpha
+        for optimizer in (self.optimizer_Actor, self.optimizer_Critic, self.optimizer_alpha):
+            for group in optimizer.param_groups:
+                group["lr"] = lr
+
+    def update(self, batch, train_actor=True):
         obs = batch["obs"]
         acts = batch["acts"]
         rews = batch["rews"]
@@ -171,6 +177,16 @@ class SAC():
         loss_critic.backward()
 
         self.optimizer_Critic.step()
+
+        # Reprise d'un modèle déjà entraîné : au début seules les critiques apprennent, le temps de se refaire au
+        # nouvel environnement ; l'acteur, qui les suit, se déferait s'il apprenait de critiques encore fausses
+        if not train_actor:
+            with torch.no_grad():
+                for p_copy, p in zip(self.Q1_copy.parameters(), self.Q1.parameters()):
+                    p_copy.copy_((1 - self.tau)*p_copy + self.tau*p)
+                for p_copy, p in zip(self.Q2_copy.parameters(), self.Q2.parameters()):
+                    p_copy.copy_((1 - self.tau)*p_copy + self.tau*p)
+            return loss_critic.item(), float("nan"), self.log_alpha.exp().item()
 
         # Update de l'acteur
         new_act, log_prob = self.A(obs)
@@ -267,15 +283,15 @@ def evaluate(environment, algo, episodes, render=False):
     return np.mean(returns), np.mean(distances), np.mean(successes)
 
 
-def make_env(start_states=None):
+def make_env(start_states=None, camera=True):
     # Fonction au niveau du module (et pas une lambda) pour pouvoir être envoyée aux processus des simulations
-    return env.PickPlaceEnv(start_states=start_states)
+    return env.PickPlaceEnv(start_states=start_states, camera=camera)
 
 
-def train(total_steps, warmup, n_envs, updates_per_step, log_every, eval_every, eval_episodes, save_path, seed, start_states=None):
+def train(total_steps, warmup, n_envs, updates_per_step, log_every, eval_every, eval_episodes, save_path, seed, start_states=None, camera=True, final_lr=3e-5, init=None, freeze=100_000):
     # Les simulations d'entraînement démarrent un épisode sur deux en cours de route (états de expert.py)
     # L'environnement d'évaluation, plus bas, part toujours du début : c'est lui qui mesure le vrai taux de succès
-    make_train_env = partial(make_env, start_states)
+    make_train_env = partial(make_env, start_states, camera)
 
     # Les simulations parallèles sont créées avant d'utiliser le GPU, pour que les processus n'héritent pas de CUDA
     # SAME_STEP : quand un épisode se termine, step() renvoie directement l'observation du nouvel épisode
@@ -291,7 +307,7 @@ def train(total_steps, warmup, n_envs, updates_per_step, log_every, eval_every, 
     np.random.seed(seed)
     torch.manual_seed(seed)
 
-    eval_environment = env.PickPlaceEnv()
+    eval_environment = env.PickPlaceEnv(camera=camera)
     obs_dim = envs.single_observation_space.shape[0]
     act_dim = envs.single_action_space.shape[0]
     envs.action_space.seed(seed)
@@ -299,6 +315,10 @@ def train(total_steps, warmup, n_envs, updates_per_step, log_every, eval_every, 
     # Le buffer peut contenir tout l'entraînement : rien n'est jamais écrasé
     buffer = ReplayBuffer(obs_dim=obs_dim, act_dim=act_dim, size=total_steps + n_envs, device=device)
     algo = SAC(obs_dim, act_dim, device=device)
+    # Reprise : on part des poids d'un modèle déjà entraîné (même observation), dans un environnement qui a changé
+    if init is not None:
+        algo.load(init)
+        print(f"Poids de départ : {init} | acteur figé pendant {freeze} pas après le remplissage du buffer")
 
     # Chaque simulation reçoit sa propre graine (seed, seed + 1, ...)
     obs, _ = envs.reset(seed=seed)
@@ -318,7 +338,8 @@ def train(total_steps, warmup, n_envs, updates_per_step, log_every, eval_every, 
         step += n_envs
 
         # Actions aléatoires au début pour remplir le buffer avec des données variées
-        if step <= warmup:
+        # En reprise, c'est le modèle de départ qui remplit le buffer : ses essais valent mieux que le hasard
+        if step <= warmup and init is None:
             actions = envs.action_space.sample()
         else:
             actions = algo.act(obs)
@@ -346,8 +367,11 @@ def train(total_steps, warmup, n_envs, updates_per_step, log_every, eval_every, 
         obs = next_obs
 
         if step > warmup:
+            # Pas d'apprentissage : 3e-4 pendant la première moitié, puis il descend en ligne droite jusqu'à final_lr
+            # De petits pas en fin d'entraînement évitent que la politique se défasse d'une évaluation à la suivante
+            algo.set_lr(3e-4 + (final_lr - 3e-4) * max(0.0, 2 * step / total_steps - 1))
             for _ in range(updates_per_step):
-                loss_critic, loss_actor, alpha = algo.update(buffer.sample_batch())
+                loss_critic, loss_actor, alpha = algo.update(buffer.sample_batch(), init is None or step > warmup + freeze)
 
         # step avance de n_envs à la fois : on regarde si on vient de franchir un multiple de log_every
         if step // log_every > previous_step // log_every and returns:
@@ -385,18 +409,24 @@ if __name__ == "__main__":
     parser.add_argument("--log-every", type=int, default=10_000)
     parser.add_argument("--eval-every", type=int, default=50_000)
     parser.add_argument("--eval-episodes", type=int, default=20)
+    parser.add_argument("--init", type=str, default=None,
+                        help="modèle déjà entraîné dont on reprend les poids (même taille d'observation)")
+    parser.add_argument("--final-lr", type=float, default=3e-5,
+                        help="pas d'apprentissage à la fin de l'entraînement (3e-4 pour le garder constant)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--save", type=str, default=str(Path(__file__).parent / "checkpoints" / "sac_pickplace.pt"))
     parser.add_argument("--starts", type=str, default=str(Path(__file__).parent / "starts.npy"),
                         help="états de départ en cours de route, écrits par expert.py")
     parser.add_argument("--no-starts", action="store_true", help="tous les épisodes d'entraînement partent du début")
+    parser.add_argument("--no-camera", action="store_true",
+                        help="l'agent reçoit la position exacte du cube, au lieu de ce que voit la caméra du bras")
     parser.add_argument("--eval", type=str, default=None, help="chemin d'un modèle à évaluer au lieu d'entraîner")
     parser.add_argument("--render", action="store_true", help="affiche le viewer MuJoCo pendant l'évaluation")
     args = parser.parse_args()
 
     if args.eval is not None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        environment = env.PickPlaceEnv()
+        environment = env.PickPlaceEnv(camera=not args.no_camera)
         algo = SAC(environment.observation_space.shape[0], environment.action_space.shape[0], device=device)
         algo.load(args.eval)
         environment.reset(seed=args.seed)
@@ -407,4 +437,5 @@ if __name__ == "__main__":
         save_path.parent.mkdir(parents=True, exist_ok=True)
         updates_per_step = args.updates_per_step if args.updates_per_step is not None else args.n_envs
         train(args.steps, args.warmup, args.n_envs, updates_per_step, args.log_every, args.eval_every,
-              args.eval_episodes, save_path, args.seed, None if args.no_starts else args.starts)
+              args.eval_episodes, save_path, args.seed, None if args.no_starts else args.starts,
+              not args.no_camera, args.final_lr, args.init)

@@ -4,3 +4,4 @@ src/reach/checkpoints/
 *.pth
 src/PickPlace/checkpoints/
 src/PickPlace/starts.npy
+robot/runs/
